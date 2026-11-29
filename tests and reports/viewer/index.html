@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>KAN-GNN Benchmark Explorer</title>
+  <link rel="stylesheet" href="/styles.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header class="top">
+    <div class="wrap top-row">
+      <div><p class="project">KAN-GNN framework</p><h1>Benchmark explorer</h1></div>
+      <div class="top-controls">
+        <label>Experiment <select id="experiment"></select></label>
+        <button id="refresh">Refresh results</button>
+      </div>
+    </div>
+  </header>
+  <main class="wrap">
+    <div id="notice" role="status">Loading benchmark reports…</div>
+    <section class="overview" aria-label="Experiment progress">
+      <div class="overview-copy">
+        <h2 id="experiment-name">Experiment progress</h2>
+        <p id="protocol"></p>
+        <p id="totals"></p>
+        <p id="latest-completed"></p>
+      </div>
+      <div id="coverage" class="coverage" aria-label="Scored configurations and seed completion by dataset"></div>
+    </section>
+    <div class="workbench">
+      <aside class="filters" aria-label="Filters">
+        <div class="heading"><h2>Filters</h2><button id="reset" class="quiet">Reset</button></div>
+        <label class="field">Search models <input id="search" type="search" placeholder="Model ID or dataset"></label>
+        <fieldset class="parameter-range">
+          <legend>Trainable parameters</legend>
+          <div class="inline">
+            <label class="field">Min <input id="params-min" type="number" min="0" step="1" placeholder="Any"></label>
+            <label class="field">Max <input id="params-max" type="number" min="0" step="1" placeholder="Any"></label>
+          </div>
+          <p id="parameter-hint" class="parameter-hint" aria-live="polite"></p>
+        </fieldset>
+        <label class="check"><input id="measured" type="checkbox" checked> Scored validation only</label>
+        <div id="facets"></div>
+        <section class="rules-section">
+          <div class="heading"><h3>Custom rules</h3><select id="logic" aria-label="Rule logic"><option value="all">Match all</option><option value="any">Match any</option></select></div>
+          <div id="rules"></div>
+          <button id="add-rule">Add rule</button>
+        </section>
+        <form id="preset-form">
+          <label class="field">Saved views <select id="presets"></select></label>
+          <div class="inline"><input id="preset-name" aria-label="View name" placeholder="View name" maxlength="70" required><button>Save</button></div>
+          <button id="delete-preset" type="button" class="quiet" hidden>Delete selected view</button>
+        </form>
+      </aside>
+      <div class="content">
+        <section class="ranking">
+          <div class="heading"><div><h2>Validation leaderboard</h2><p id="ranking-caption">Validation score on one dataset</p></div>
+            <div class="inline rank-controls">
+              <label class="field">Ranking dataset <select id="rank-dataset"></select></label>
+              <label class="field">Ranking seeds <select id="rank-seeds"></select></label>
+            </div>
+          </div>
+          <div id="ranking"></div>
+        </section>
+        <section class="results">
+          <div class="result-controls">
+            <div class="mode" role="group" aria-label="Results level">
+              <button id="matrix-mode" aria-pressed="true">Configuration matrix</button>
+              <button id="seed-mode" aria-pressed="false">Seed runs</button>
+            </div>
+            <div class="inline">
+              <details id="columns"><summary>Columns</summary><div id="column-list"></div></details>
+              <button id="export">Export CSV</button>
+            </div>
+          </div>
+          <p id="result-count" class="result-count" role="status"></p>
+          <div class="table-scroll"><table aria-label="Filtered benchmark results"><thead id="thead"></thead><tbody id="tbody"></tbody></table></div>
+          <div class="pager"><button id="prev">Previous</button><span id="page-number"></span><button id="next">Next</button></div>
+        </section>
+      </div>
+    </div>
+  </main>
+  <dialog id="inspect">
+    <div class="dialog-heading"><div><p id="inspect-dataset"></p><h2 id="inspect-title"></h2></div><form method="dialog"><button>Close</button></form></div>
+    <div id="inspect-content"></div>
+  </dialog>
+</body>
+</html>

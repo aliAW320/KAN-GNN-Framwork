@@ -8,7 +8,7 @@ from kangnn import seed_everything
 
 from .grid import build_model
 from .checkpoints import save_best
-from .metrics import masked_loss, score_predictions
+from .metrics import check_auc_layout, masked_loss, score_predictions
 
 
 def statistics(graphs, train_indices):
@@ -25,12 +25,16 @@ def statistics(graphs, train_indices):
 
 
 @torch.no_grad()
-def evaluate(model, loader, device, stats, kind):
+def evaluate(model, loader, device, stats, kind, wait_for_gpu=None, check_auc=False):
+    if wait_for_gpu is not None:
+        wait_for_gpu()
     model.eval()
     mean, scale, ymean, yscale, supported = [value.to(device) for value in stats]
     outputs, labels, losses = [], [], []
     observed_count = 0
     for batch in loader:
+        if wait_for_gpu is not None:
+            wait_for_gpu()
         batch = batch.to(device)
         batch.x = (batch.x - mean) / scale
         y = batch.y.clone()
@@ -44,17 +48,38 @@ def evaluate(model, loader, device, stats, kind):
             observed_count += count
         outputs.append((raw*yscale + ymean if kind == "regression" else raw).cpu())
         labels.append(y.cpu())
-    result = score_predictions(torch.cat(outputs), torch.cat(labels), kind)
+    result = score_predictions(torch.cat(outputs), torch.cat(labels), kind, check_auc)
     result["loss"] = sum(losses)/observed_count if observed_count else None
     return result
 
 
+def evaluate_checked(model, loader, alternate, device, stats, kind, wait_for_gpu=None):
+    if kind != "classification" or alternate is None:
+        return evaluate(model, loader, device, stats, kind, wait_for_gpu)
+    primary = evaluate(model, loader, device, stats, kind, wait_for_gpu, check_auc=True)
+    if len(primary["near_constant_tasks"]) == primary["valid_tasks"]:
+        return check_auc_layout(primary, primary)
+    repeated = evaluate(model, alternate, device, stats, kind, wait_for_gpu, check_auc=True)
+    return check_auc_layout(primary, repeated)
+
+
+def evaluation_loaders(graphs, indices, batch_size, guarded):
+    graphs = [graphs[i] for i in indices]
+    loader = DataLoader(graphs, batch_size=batch_size, shuffle=False)
+    alternate = (DataLoader(graphs[::-1], batch_size=max(1, batch_size // 2), shuffle=False)
+                 if guarded else None)
+    return loader, alternate
+
+
 def train_one(candidate, graphs, splits, kind, *, seed=0, epochs=20, width=32,
               graph_layers=2, batch_size=32, lr=0.001, device="cpu", patience=200, checkpoint_path=None,
-              checkpoint_metadata=None, deterministic=True):
+              checkpoint_metadata=None, deterministic=True, wait_for_gpu=None,
+              on_first_batch=None, validation_only=False):
     if epochs < 1 or min(width, graph_layers, batch_size, patience) < 1 or lr <= 0:
         raise ValueError("Training budgets and learning rate must be positive")
     seed_everything(seed)
+    if wait_for_gpu is not None:
+        wait_for_gpu()
     if not deterministic:
         torch.use_deterministic_algorithms(False)
     stats = statistics(graphs, splits[0])
@@ -64,8 +89,8 @@ def train_one(candidate, graphs, splits, kind, *, seed=0, epochs=20, width=32,
     generator = torch.Generator().manual_seed(seed)
     train_loader = DataLoader([graphs[i] for i in splits[0]], batch_size=batch_size,
                                shuffle=True, generator=generator, num_workers=0)
-    val_loader = DataLoader([graphs[i] for i in splits[1]], batch_size=batch_size, shuffle=False)
-    test_loader = DataLoader([graphs[i] for i in splits[2]], batch_size=batch_size, shuffle=False)
+    val_loader, alternate_val = evaluation_loaders(
+        graphs, splits[1], batch_size, validation_only and kind == "classification")
     optimizer = torch.optim.Adam(model.parameters(), lr=lr)
     mean, scale, ymean, yscale, _ = [value.to(device) for value in stats]
     best, best_state, best_epoch, stale = None, None, None, 0
@@ -74,6 +99,8 @@ def train_one(candidate, graphs, splits, kind, *, seed=0, epochs=20, width=32,
     for epoch in range(1, epochs+1):
         model.train()
         for batch in train_loader:
+            if wait_for_gpu is not None:
+                wait_for_gpu()
             batch = batch.to(device)
             batch.x = (batch.x-mean)/scale
             y = (batch.y-ymean)/yscale if kind == "regression" else batch.y
@@ -85,7 +112,10 @@ def train_one(candidate, graphs, splits, kind, *, seed=0, epochs=20, width=32,
                 raise ValueError("Nonfinite training loss")
             loss.backward()
             optimizer.step()
-        validation = evaluate(model, val_loader, device, stats, kind)
+            if on_first_batch is not None:
+                on_first_batch()
+                on_first_batch = None
+        validation = evaluate_checked(model, val_loader, alternate_val, device, stats, kind, wait_for_gpu)
         if validation["score"] is not None:
             objective = (-validation["score"] if kind == "classification" else validation["score"])
             selection_metric = validation["metric"]
@@ -94,10 +124,13 @@ def train_one(candidate, graphs, splits, kind, *, seed=0, epochs=20, width=32,
             selection_metric = "validation_loss_fallback"
         if objective is None or not torch.isfinite(torch.tensor(objective)):
             raise ValueError("No finite validation objective")
-        history.append({"epoch": epoch, "validation_loss": objective,
+        # Keep unrankable fallback checkpoints below any checkpoint with a defined metric.
+        order = (validation["score"] is None, objective)
+        history.append({"epoch": epoch, "validation_loss": validation["loss"],
+                        "selection_objective": objective,
                         "validation_score": validation["score"]})
-        if best is None or objective < best:
-            best, best_epoch, stale = objective, epoch, 0
+        if best is None or order < best:
+            best, best_epoch, stale = order, epoch, 0
             best_state = {key: value.detach().cpu().clone() for key, value in model.state_dict().items()}
             if checkpoint_path is not None:
                 save_best(checkpoint_path, model, best_state, stats,
@@ -108,9 +141,14 @@ def train_one(candidate, graphs, splits, kind, *, seed=0, epochs=20, width=32,
             stale += 1
         if stale >= patience:
             break
+    if wait_for_gpu is not None:
+        wait_for_gpu()
     model.load_state_dict(best_state)
-    validation = evaluate(model, val_loader, device, stats, kind)
-    test = evaluate(model, test_loader, device, stats, kind)
+    validation = evaluate_checked(model, val_loader, alternate_val, device, stats, kind, wait_for_gpu)
+    test = {"score": None, "status": "withheld"}
+    if not validation_only:
+        test_loader, _ = evaluation_loaders(graphs, splits[2], batch_size, False)
+        test = evaluate(model, test_loader, device, stats, kind, wait_for_gpu)
     return {"parameters": parameters, "effective_hidden_channels": model.config.hidden_channels,
             "best_epoch": best_epoch, "epochs_executed": len(history),
             "validation": validation, "test": test, "selection_metric": selection_metric,

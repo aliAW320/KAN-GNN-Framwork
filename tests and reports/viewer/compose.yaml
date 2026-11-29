@@ -1,0 +1,24 @@
+name: kan-gnn-viewer
+
+services:
+  viewer:
+    build:
+      context: .
+    init: true
+    restart: unless-stopped
+    read_only: true
+    ports:
+      - "${VIEWER_BIND:-127.0.0.1}:${VIEWER_PORT:-3000}:8080"
+    volumes:
+      - type: bind
+        source: ../reports
+        target: /reports
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ../reference/paper_results.csv
+        target: /reference/paper_results.csv
+        read_only: true
+        bind:
+          create_host_path: false

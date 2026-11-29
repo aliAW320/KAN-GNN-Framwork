@@ -9,6 +9,37 @@ The main experiment is configured for your **RTX 4060 Ti**, **200 epochs** and
 trained on this CPU machine. The local measured results are explicitly labeled
 small pipeline diagnostics, not final paper comparisons.
 
+## Corrected validation sweep
+
+The current runner writes to `reports/gpu_parent_validation_v2/`. It keeps salts,
+charge variants, and records sharing either the original or standardized
+scaffold together. All five seeds share one fixed test holdout. The seeds vary
+the training and validation partitions within the development set.
+
+Classification validation checks near-constant logits and replays predictions
+with reversed validation order and smaller batches. Flagged tasks contribute a
+tie score of 0.5 to a multi-task AUC, and a run with no stable AUC task has no
+rankable score. The viewer compares validation scores on a matching seed set.
+
+```bash
+bash 'tests and reports/run_gpu.sh' --adaptive-gpu
+```
+
+The sweep withholds all test scores. After a full validation scope has finished,
+the `confirm` command locks the winning architecture by mean validation score
+and releases its fixed-holdout metrics. Supply the same plan settings used for
+training. The optional `--model-ids` argument defines a validation-only shortlist
+and is locked on first confirmation.
+
+```bash
+python -m gnn_benchmark.cli confirm --datasets bace
+```
+
+The original `gpu_200_epoch_plan/` is a legacy exploratory experiment. Its
+checkpoints cannot resume the corrected split protocol. Numerically invalid
+legacy files identified by the checkpoint audit were moved to `quarantine/`,
+with their replay evidence in `audit.json`.
+
 ## Main outputs
 
 - [GPU experiment matrix and report](reports/gpu_200_epoch_plan/REPORT.md)
@@ -22,6 +53,60 @@ small pipeline diagnostics, not final paper comparisons.
 Reports include **pending**, **partial**, **completed**, **undefined metric**,
 **failed**, and **excluded-no-KAN** states. Pending scores remain empty: published
 paper scores are never substituted for local model measurements.
+
+### Browse reports locally
+
+From the repository root, start the viewer and open
+[http://127.0.0.1:8766](http://127.0.0.1:8766):
+
+```bash
+python3 'tests and reports/viewer/serve.py'
+```
+
+The viewer uses Python's standard library. It discovers experiment directories
+with a `plan.json` under `reports/` and reads completed and failed seed JSON
+files on **Refresh results**. The experiment menu keeps diagnostic and full-data
+results separate. Use `--reports-dir` to point at another parent directory of
+experiment folders.
+
+- **Configuration matrix** includes the planned architecture/dataset pairs,
+  measured seed means, sample standard deviations, and completion counts. Turn
+  off **Measured scores only** to see pending, excluded, failed, or undefined
+  rows.
+- **Seed runs** shows saved results one seed at a time. Click an architecture
+  to inspect validation history, the selected epoch, per-target scores, and
+  published references. Rankings use a single dataset, with higher ROC-AUC
+  and lower MAE preferred.
+- Combine multiple values within a filter, then add numeric or text rules.
+  Choose **Match all** or **Match any** for the rules. For example, select
+  Classification via **Metric → ROC-AUC**, choose **Operator → GATv2**, then
+  add **Test score at least 0.8**. Save the view or export its rows to CSV.
+- The **Parameters** column shows recorded trainable parameter counts. Use
+  **Min** and **Max** to set an inclusive range. Rows without recorded counts
+  appear when both bounds are blank and any other filters allow them.
+
+Aggregate scores use available defined seed scores. A partial row may contain
+only one score, in which case sample standard deviation is unavailable.
+Published references use a separate protocol and are provided for context.
+
+### Run the viewer in Docker
+
+From the repository root:
+
+```bash
+docker compose -f 'tests and reports/viewer/compose.yaml' up --build -d
+```
+
+Open [http://127.0.0.1:3000](http://127.0.0.1:3000). The container listens on
+port 8080 internally and mounts the reports and paper references read-only.
+Results update every 30 seconds while the page is visible and refresh when you
+return to the tab. The dataset cards count completed seed runs separately from
+configurations with a scored validation result. **Refresh results** also reads
+them immediately.
+Prefix the command with `VIEWER_PORT=8080` to use host port 8080, or set
+`VIEWER_BIND` to a server interface address to allow access from that network.
+The viewer has no login, so use a trusted network or an authenticated proxy
+for remote access.
 
 ## 1. Exact architecture grid
 
@@ -151,6 +236,32 @@ preserved, but optimizer/RNG mid-epoch resume is not implemented. Failed jobs ar
 skipped unless `--retry-failed` is supplied. Source/data/protocol changes require
 a new output directory; training-library/device changes are also checked against
 `training_environment.json` once actual training has begun.
+
+The runner exhausts the selected datasets and models for seed 0 before moving
+to seed 1, then repeats for the remaining seeds. To continue the existing GPU
+plan, use the same GPU Python environment, run `bash 'tests and reports/run_gpu.sh'`,
+and leave the plan settings at their saved values. The seed-first scheduling
+revision is explicitly compatible with the original GPU plan's source hash.
+Add `--max-runs 10` to pause after ten newly attempted jobs.
+
+### Adaptive GPU scheduling
+
+```bash
+bash 'tests and reports/run_gpu.sh' --adaptive-gpu
+```
+
+The adaptive scheduler starts one worker and can overlap one more model after
+two GPU samples below 80% utilization, at least 4,096 MiB free VRAM, and enough
+host RAM for another dataset copy. It caps the second worker's PyTorch memory
+budget and leaves a 1,536 MiB margin. If a model runs out of VRAM while
+overlapping, the runner waits for the active work to finish and retrains that
+job alone. A failure in isolation stops the sweep and leaves unfinished jobs
+eligible on the next invocation. Completed jobs remain resumable by seed.
+
+The thermal guard pauses workers between training or evaluation batches when
+the GPU reaches 80°C and resumes at 65°C or below. It checks every five seconds
+and pauses dispatch if telemetry is unavailable. The defaults can be passed
+explicitly as `--gpu-pause-c 80 --gpu-resume-c 65`.
 
 ## 4. Determinism and GPU behavior
 
@@ -282,7 +393,9 @@ selection, quantum-target units and MAE aggregation may differ from the paper.
 MUV has no full-supervised reference in these tables. Do not interpret a numerical
 delta as statistically established superiority under a matched protocol.
 
-Reports refresh after every 25 newly attempted jobs and at bounded/normal exit.
+Reports refresh after every 25 newly attempted serial jobs and at bounded/normal exit.
+Adaptive training saves each seed result immediately for the viewer and rebuilds
+the CSV/Markdown reports at exit.
 For current results before that interval, run the separate `report` command.
 Individual result/checkpoint files are written immediately as available.
 

@@ -61,6 +61,7 @@ def test_prepare_run_resume_fail_retry_and_provenance_guards(tmp_path, monkeypat
     invoke(monkeypatch, "run", *common, "--retry-failed")
     completed = json.loads(result_path.read_text())
     assert completed["status"] == "completed"
+    assert completed["test"] == {"score": None, "status": "withheld"}
     assert result_path.with_name("seed-0-best.pt").exists()
     invoke(monkeypatch, "run", *common)
     assert json.loads(result_path.read_text()) == completed
@@ -76,6 +77,52 @@ def test_prepare_run_resume_fail_retry_and_provenance_guards(tmp_path, monkeypat
         handle.write("CCCC,0\n")
     with pytest.raises(SystemExit):
         invoke(monkeypatch, "plan", *common)
+
+
+def test_corrected_seed_first_schedule_resumes_own_plan(tmp_path, monkeypatch):
+    data = tiny_data(tmp_path)
+    bace = data / "bace" / "raw"
+    bace.mkdir(parents=True)
+    source = (data / "bbbp" / "raw" / "small.csv").read_text()
+    (bace / "small.csv").write_text(source.replace("smiles,p_np", "mol,Class"))
+    output = tmp_path / "output"
+    models = ["pre-mlp__gcn__msg-kan__upd-kan__head-mlp__rbf",
+              "pre-mlp__gcn__msg-kan__upd-kan__head-mlp__tanh"]
+    common = ["--data", data, "--output", output, "--cache", tmp_path / "cache",
+              "--epochs", "1", "--seeds", "0", "1", "--width", "4",
+              "--device", "cpu", "--model-ids", *models]
+    scheduled = []
+
+    def fake_train(candidate, graphs, splits, kind, *, seed, checkpoint_metadata, **kwargs):
+        scheduled.append((seed, checkpoint_metadata["dataset"], candidate.id))
+        return {"validation": {"score": 0.5}, "test": {"score": None, "status": "withheld"},
+                "parameters": 100, "seconds": 1.0}
+
+    monkeypatch.setattr(cli, "train_one", fake_train)
+    invoke(monkeypatch, "run", *common, "--max-runs", "1")
+    first_result = next((output / "results").glob("*/*/seed-0.json"))
+    original_result = first_result.read_bytes()
+    assert scheduled == [(0, "bace", models[0])]
+
+    plan_path = output / "plan.json"
+    plan = json.loads(plan_path.read_text())
+    current_hash = plan["code_sha256"]
+    legacy_hash = "1ced5c357165ab2183c5f082b49a0b9f3f9444ce26c08bc0458a933ed26732c4"
+    assert not cli.compatible_code_hash(legacy_hash, current_hash)
+    assert not cli.compatible_code_hash(legacy_hash, "unreviewed")
+    plan["code_sha256"] = legacy_hash
+    cli.atomic_json(plan_path, plan)
+    with pytest.raises(SystemExit):
+        invoke(monkeypatch, "run", *common)
+    plan["code_sha256"] = current_hash
+    cli.atomic_json(plan_path, plan)
+    corrected_plan = plan_path.read_bytes()
+
+    invoke(monkeypatch, "run", *common)
+    assert scheduled == [(seed, dataset, model) for seed in (0, 1)
+                         for dataset in ("bace", "bbbp") for model in models]
+    assert first_result.read_bytes() == original_result
+    assert plan_path.read_bytes() == corrected_plan
 
 
 @pytest.mark.parametrize("options", [["--epochs", "0"], ["--limit", "2"], ["--max-runs", "0"],

@@ -23,6 +23,7 @@ def write_csv(path, rows, fields):
 def create_reports(output, paper_path):
     output = Path(output)
     plan = json.loads((output / "plan.json").read_text())
+    validation_sweep = bool(plan["settings"].get("evaluation_protocol"))
     references = read_paper(paper_path)
     reference_by_dataset = {}
     for row in references:
@@ -44,10 +45,13 @@ def create_reports(output, paper_path):
                 elif record:
                     failures.append(record)
             scores = [r["test"]["score"] for r in completed if r["test"]["score"] is not None]
+            validations = [r["validation"]["score"] for r in completed
+                           if r.get("validation", {}).get("score") is not None]
+            ranked = validations if validation_sweep else scores
             status = "excluded_no_kan" if not candidate["has_kan"] else "pending"
             if candidate["has_kan"]:
                 if len(completed) == len(plan["seeds"]):
-                    status = "completed" if len(scores) == len(completed) else "completed_undefined_metric"
+                    status = "completed" if len(ranked) == len(completed) else "completed_undefined_metric"
                 elif completed:
                     status = "partial"
                 elif failures:
@@ -60,7 +64,9 @@ def create_reports(output, paper_path):
                     else min(paper, key=lambda r: float(r["mean"]))) if paper else None
             row = {"dataset": dataset, **candidate, "metric": metric, "status": status,
                    "runs_completed": len(completed), "runs_failed": len(failures),
-                   "runs_expected": len(plan["seeds"]), "test_mean": mean, "test_std": std,
+                   "runs_expected": len(plan["seeds"]),
+                   "validation_mean": float(np.mean(validations)) if validations else None,
+                   "validation_scored_seeds": len(validations), "test_mean": mean, "test_std": std,
                    "parameters": completed[0]["parameters"] if completed else None,
                    "mean_seconds": float(np.mean([r["seconds"] for r in completed])) if completed else None,
                    "paper_best_model": best["paper_model"] if best else None,
@@ -93,7 +99,11 @@ def create_reports(output, paper_path):
              f"datasets: {len(plan['datasets'])}; seeds: {plan['seeds']}.", "",
              "| Status | Model/dataset combinations |", "|---|---:|"]
     lines += [f"| {key} | {value} |" for key, value in sorted(counts.items())]
-    lines += ["", "Pending rows are not measured results. Excluded rows were never trained.", "",
+    lines += ["", "Pending rows are not measured results. Excluded rows were never trained.", ""]
+    if validation_sweep:
+        lines += ["The sweep uses validation scores. The fixed test set stays withheld until confirmation "
+                  "locks a validation-selected architecture.", ""]
+    lines += [
               "## Results and paper context", "",
               "All configurations, including pending/excluded ones: `all_models_datasets.csv`.",
               "Paper-model joins: `paper_comparisons.csv`; reference values are published means/stds, not local runs.",
@@ -101,9 +111,12 @@ def create_reports(output, paper_path):
               "are not established as identical to the paper. Deltas are contextual and do not prove reproduction "
               "or superiority. MUV has no comparable full-supervised result in the paper's tables 2/3.", "",
               "## Completed rows", "",
-              "| Dataset | Model | Test score | Seeds completed |", "|---|---|---:|---:|"]
+              "| Dataset | Model | Validation score | Test score | Seeds completed |",
+              "|---|---|---:|---:|---:|"]
     for row in rows:
-        if row["test_mean"] is not None:
-            lines.append(f"| {row['dataset']} | {row['model_id']} | {row['test_mean']:.6g} | {row['runs_completed']} |")
+        if row["validation_mean"] is not None or row["test_mean"] is not None:
+            validation = "" if row["validation_mean"] is None else f"{row['validation_mean']:.6g}"
+            test = "" if row["test_mean"] is None else f"{row['test_mean']:.6g}"
+            lines.append(f"| {row['dataset']} | {row['model_id']} | {validation} | {test} | {row['runs_completed']} |")
     (output / "REPORT.md").write_text("\n".join(lines)+"\n")
     return summary

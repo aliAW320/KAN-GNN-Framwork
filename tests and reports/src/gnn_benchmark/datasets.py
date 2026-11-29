@@ -16,6 +16,7 @@ SINGLE_TARGET = {"bbbp": "p_np", "hiv": "HIV_active", "bace": "Class",
 QM9_TARGETS = ("mu", "alpha", "homo", "lumo", "gap", "r2", "zpve", "u0", "u298",
                "h298", "g298", "cv")
 FEATURE_VERSION = "rdkit-dense9-v1-no-bond-features"
+SPLIT_PROTOCOL = "parent-scaffold-fixed-test-v2"
 
 
 def discover(root):
@@ -73,6 +74,52 @@ def molecule_graph(smiles):
     return graph, {"canonical": canonical, "scaffold": scaffold}
 
 
+def parent_groups(keys):
+    """Join raw scaffolds, neutral largest-fragment identities and their scaffolds."""
+    from rdkit import Chem, rdBase
+    from rdkit.Chem.MolStandardize import rdMolStandardize
+    from rdkit.Chem.Scaffolds import MurckoScaffold
+
+    roots = list(range(len(keys)))
+    owners = {}
+
+    def root(index):
+        while roots[index] != index:
+            roots[index] = roots[roots[index]]
+            index = roots[index]
+        return index
+
+    uncharger = rdMolStandardize.Uncharger()
+    parent_cache = {}
+    with rdBase.BlockLogs():
+        for index, key in enumerate(keys):
+            canonical = key["canonical"]
+            if canonical not in parent_cache:
+                mol = Chem.MolFromSmiles(canonical)
+                if mol is None:
+                    raise ValueError("Cannot parse canonical SMILES for split grouping")
+                if "." in canonical:
+                    mol = rdMolStandardize.FragmentParent(mol, skipStandardize=True)
+                if "+" in canonical or "-" in canonical:
+                    mol = uncharger.uncharge(mol)
+                # Fragment removal and charge normalization can invalidate RDKit ring caches.
+                Chem.GetSymmSSSR(mol)
+                parent_cache[canonical] = (
+                    Chem.MolToSmiles(mol, isomericSmiles=False),
+                    MurckoScaffold.MurckoScaffoldSmiles(mol=mol, includeChirality=False),
+                )
+            identity, scaffold = parent_cache[canonical]
+            for family in (("raw_scaffold", key["scaffold"]), ("parent", identity),
+                           ("parent_scaffold", scaffold)):
+                previous = owners.setdefault(family, index)
+                roots[root(index)] = root(previous)
+
+    groups = {}
+    for index in range(len(keys)):
+        groups.setdefault(root(index), []).append(index)
+    return [(min(keys[index]["canonical"] for index in rows), rows) for rows in groups.values()]
+
+
 def load_dataset(name, path, limit=None):
     from rdkit import rdBase
     graphs, keys, invalid = [], [], []
@@ -128,22 +175,36 @@ def scaffold_split(keys, seed=0):
     groups = {}
     for i, key in enumerate(keys):
         groups.setdefault(key["scaffold"], []).append(i)
-    if len(groups) < 3:
-        raise ValueError("Need at least three scaffold groups for a leakage-free split")
+    return partition_groups(groups.items(), seed, (0.8, 0.1, 0.1))
+
+
+def partition_groups(groups, seed, fractions):
+    groups = list(groups)
+    if len(groups) < len(fractions):
+        raise ValueError("Too few independent groups for the requested split")
     def rank(item):
         return (-len(item[1]), hashlib.sha256(f"{seed}:{item[0]}".encode()).hexdigest())
-    ordered = sorted(groups.items(), key=rank)
-    splits = [[], [], []]
-    capacities = [0.8 * len(keys), 0.1 * len(keys), 0.1 * len(keys)]
+    ordered = sorted(groups, key=rank)
+    splits = [[] for _ in fractions]
+    size = sum(len(rows) for _, rows in groups)
+    capacities = [fraction * size for fraction in fractions]
     for index, (_, group) in enumerate(ordered):
         remaining = len(ordered) - index
         empty = [i for i, part in enumerate(splits) if not part]
         if remaining == len(empty):
             choice = empty[0]
         else:
-            choice = max(range(3), key=lambda i: (capacities[i]-len(splits[i])) / capacities[i])
+            choice = max(range(len(splits)), key=lambda i: (capacities[i]-len(splits[i])) / capacities[i])
         splits[choice].extend(group)
     return tuple(sorted(part) for part in splits)
+
+
+def fixed_test_splits(groups, seeds):
+    """All candidates and seeds share one untouched test partition."""
+    _, _, test = partition_groups(groups, "holdout-v2", (0.8, 0.1, 0.1))
+    test_ids = set(test)
+    development = [(name, rows) for name, rows in groups if rows[0] not in test_ids]
+    return {seed: (*partition_groups(development, seed, (8/9, 1/9)), test) for seed in seeds}
 
 
 def save_metadata(path, metadata):
